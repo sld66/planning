@@ -65,6 +65,10 @@ const App: React.FC = () => {
   const [isSyncing, setIsSyncing] = useState(false);
   const [cloudStatus, setCloudStatus] = useState<'idle' | 'success' | 'error'>('idle');
 
+  const [saveError, setSaveError] = useState<string | null>(null);
+  // Dernière version connue comme enregistrée dans la base (null = inconnue)
+  const [savedSnapshot, setSavedSnapshot] = useState<string | null>(null);
+
   const [staffNames, setStaffNames] = useState<string[]>(() => {
     const saved = localStorage.getItem('staff_names');
     return saved ? JSON.parse(saved) : DEFAULT_STAFF_NAMES;
@@ -83,6 +87,21 @@ const App: React.FC = () => {
   const [googleScriptUrl, setGoogleScriptUrl] = useState<string>(() => {
     return localStorage.getItem('google_script_url') || CLOUD_DATABASE_URL;
   });
+
+  const currentSnapshot = useMemo(
+    () => JSON.stringify([staffNames, missionTypes, scheduleData]),
+    [staffNames, missionTypes, scheduleData]
+  );
+  const hasUnsavedChanges = isAdmin && savedSnapshot !== null && savedSnapshot !== currentSnapshot;
+  const mustWarn = isAdmin && (hasUnsavedChanges || saveError !== null);
+
+  // Avertit avant de fermer ou recharger la page si tout n'est pas enregistré
+  useEffect(() => {
+    if (!mustWarn) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [mustWarn]);
 
   // Persistance Locale
   useEffect(() => localStorage.setItem('app_role', isAdmin ? 'admin' : 'user'), [isAdmin]);
@@ -192,17 +211,26 @@ const App: React.FC = () => {
     setIsSyncing(true);
     try {
       const payload = { staffNames, missionTypes, scheduleData, lastSync: new Date().toISOString() };
-      await fetch(googleScriptUrl, { 
-        method: 'POST', 
-        mode: 'no-cors', 
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload) 
+      // text/plain : permet de lire la réponse de Google (impossible en mode no-cors)
+      const response = await fetch(googleScriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload)
       });
+      if (!response.ok) throw new Error(`Google a répondu avec l'erreur ${response.status}`);
+      let result: any;
+      try { result = JSON.parse(await response.text()); }
+      catch { throw new Error("Réponse de Google illisible"); }
+      if (result?.ok !== true) throw new Error(result?.erreur || "Enregistrement refusé par Google");
+      setSavedSnapshot(JSON.stringify([staffNames, missionTypes, scheduleData]));
+      setSaveError(null);
       setCloudStatus('success');
-      alert("Données synchronisées avec succès !");
+      alert("Planning enregistré avec succès !");
     } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
       setCloudStatus('error');
-      alert("Erreur de connexion au Cloud. Vérifiez les permissions du script Google.");
+      setSaveError(detail);
+      alert("ERREUR : l'enregistrement du planning n'a pas été confirmé.\n\nNe rechargez pas la page et réessayez.\n\nDétail : " + detail);
     } finally {
       setIsSyncing(false);
     }
@@ -220,6 +248,10 @@ const App: React.FC = () => {
           if (json.staffNames) setStaffNames(json.staffNames);
           if (json.missionTypes) setMissionTypes(json.missionTypes);
           if (json.scheduleData) setScheduleData(json.scheduleData);
+          setSavedSnapshot(JSON.stringify([
+            json.staffNames || staffNames, json.missionTypes || missionTypes, json.scheduleData
+          ]));
+          setSaveError(null);
           setCloudStatus('success');
         }
       }
@@ -306,6 +338,20 @@ const App: React.FC = () => {
           <button onClick={() => window.print()} className="p-2 bg-white border border-gray-300 rounded-lg text-gray-700 hover:bg-gray-50"><Printer size={18} /></button>
         </div>
       </header>
+
+      {mustWarn && (
+        <div role="alert" className={`no-print px-6 py-3 flex flex-wrap items-center justify-between gap-3 font-bold text-sm ${saveError ? 'bg-red-600 text-white' : 'bg-amber-100 text-amber-900'}`}>
+          <span className="flex items-center gap-2">
+            <AlertCircle size={18} />
+            {saveError
+              ? `Planning NON enregistré : ${saveError}. Ne rechargez pas la page.`
+              : "Modifications non enregistrées : cliquez sur « Publier le planning »."}
+          </span>
+          <button onClick={pushToCloud} disabled={isSyncing} className="px-4 py-2 rounded-lg bg-white text-gray-900 border disabled:opacity-50">
+            {isSyncing ? 'Enregistrement...' : saveError ? 'Réessayer' : 'Publier le planning'}
+          </button>
+        </div>
+      )}
 
       <main className="flex-1 p-4 md:p-6 space-y-6">
         <div className="flex flex-col lg:flex-row gap-6 items-start">
